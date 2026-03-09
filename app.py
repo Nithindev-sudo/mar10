@@ -14,7 +14,7 @@ from groq import Groq
 # Load environment variables
 load_dotenv()
 
-# --- Page Configuration ---
+# --- Page Configuxration ---
 st.set_page_config(
     page_title="Solution Document Synthesizer",
     page_icon="📄",
@@ -47,6 +47,9 @@ if "cr_conflict" not in st.session_state:
 
 if "kb_edit_mode" not in st.session_state:
     st.session_state.kb_edit_mode = {}
+
+if "active_view" not in st.session_state:
+    st.session_state.active_view = "input"
 
 # --- State Management Helpers ---
 def clear_inputs():
@@ -321,6 +324,7 @@ def extract_sections_from_generated_sd(md_text):
             val = m.group(1).strip()
             if val and val not in ("Module", "Functionality", "Brief Description", "CR No", "Month"):
                 sections[key] = val
+    # Fallback extraction from any simple "Field | Value" markdown rows
     for m in re.finditer(r"\|\s*Module\s*\|\s*([^|]+)\s*\|", md_text, re.I):
         if "Module" not in sections or not sections["Module"]:
             sections["Module"] = m.group(1).strip()
@@ -330,6 +334,31 @@ def extract_sections_from_generated_sd(md_text):
     for m in re.finditer(r"\|\s*Brief Description\s*\|\s*([^|]+)\s*\|", md_text, re.I):
         if "Brief_Description" not in sections or not sections["Brief_Description"]:
             sections["Brief_Description"] = m.group(1).strip()
+
+    # New: extract values from the Overview Table
+    # Expected pattern:
+    # | Module | Functionality | Brief Description |
+    # |-------|--------------|-------------------|
+    # | NDVP  | CBS          | <text>            |
+    overview_match = re.search(
+        r"\|\s*Module\s*\|\s*Functionality\s*\|\s*Brief\s+Description\s*\|\s*\n"
+        r"\|\s*-+\s*\|\s*-+\s*\|\s*-+\s*\|\s*\n"
+        r"\|\s*([^|]+?)\s*\|\s*([^|]+?)\s*\|\s*(.+?)\s*\|",
+        md_text,
+        re.IGNORECASE,
+    )
+    if overview_match:
+        module_val = overview_match.group(1).strip()
+        func_val = overview_match.group(2).strip()
+        brief_val = overview_match.group(3).strip()
+        # Always prefer values from the Overview Table, since it is the
+        # canonical source for these three fields.
+        if module_val:
+            sections["Module"] = module_val
+        if func_val:
+            sections["Functionality"] = func_val
+        if brief_val:
+            sections["Brief_Description"] = brief_val
 
     sections["Generated_SD"] = md_text
     all_keys = [
@@ -394,6 +423,22 @@ def create_filled_sd_docx(generated_sd):
         if not os.path.exists(RAW_SD_TEMPLATE_PATH):
             return None
         sections = extract_sections_from_generated_sd(generated_sd)
+        # Pre-parse parameter table (ED1P / ED2P / ED3P / Error Message / OfficeDB)
+        param_section = sections.get("Section_2_11_Changes_in_Parameters_Table", "")
+        param_values = {}
+        if param_section:
+            # Expect rows like: | ED1P | Required | Required |
+            for m in re.finditer(
+                r"\|\s*(ED1P|ED2P|ED3P|Error Message|OfficeDB)\s*\|\s*(Required|Not Required)\s*\|\s*(Required|Not Required)\s*\|",
+                param_section,
+                re.IGNORECASE,
+            ):
+                p_type = m.group(1).strip()
+                when_raw = m.group(2).strip().lower()
+                desc_raw = m.group(3).strip().lower()
+                when_val = "Required" if when_raw.startswith("required") else "Not Required"
+                desc_val = "Required" if desc_raw.startswith("required") else "Not Required"
+                param_values[p_type.lower()] = (when_val, desc_val)
         doc = Document(RAW_SD_TEMPLATE_PATH)
         paras = list(doc.paragraphs)
         i = 0
@@ -402,6 +447,11 @@ def create_filled_sd_docx(generated_sd):
             text = p.text.strip()
             for heading, key in DOC_HEADING_TO_SECTION.items():
                 if heading in text and key in sections and sections[key]:
+                    # For "Changes in Parameters", we do not want to paste the raw markdown
+                    # table text into the document; instead, we only update the existing
+                    # parameter table cells below using `param_values`.
+                    if key == "Section_2_11_Changes_in_Parameters_Table":
+                        break
                     content = sections[key]
                     ni = i + 1
                     if (text in ("CR No.", "CR No", "Month.", "Month") and 
@@ -437,6 +487,7 @@ def create_filled_sd_docx(generated_sd):
                                     next_cell.paragraphs[0].clear()
                                     next_cell.paragraphs[0].add_run(sections[key])
                                 break
+            # Update Impact / Dependencies matrix (Y/N table)
             if len(table.rows) >= 6 and len(table.columns) >= 6:
                 impact_content = sections.get("Section_2_9_Impact_Dependencies_on_Other_Functionality", "")
                 app_to_impact = {}
@@ -459,6 +510,35 @@ def create_filled_sd_docx(generated_sd):
                             for p in cell.paragraphs:
                                 p.clear()
                                 p.add_run(y_n)
+            # Update Changes in Parameters table (ED1P / ED2P / ED3P / Error Message / OfficeDB)
+            if param_values and table.rows and len(table.rows[0].cells) >= 3:
+                header_cells = table.rows[0].cells
+                header_texts = [c.text.strip() for c in header_cells]
+                if (
+                    len(header_texts) >= 3
+                    and header_texts[0].lower() == "type"
+                    and "when to set" in header_texts[1].lower()
+                    and "description" in header_texts[2].lower()
+                ):
+                    # This is the parameter table; fill rows from parsed markdown
+                    for row in table.rows[1:]:
+                        if len(row.cells) < 3:
+                            continue
+                        p_type = row.cells[0].text.strip()
+                        if not p_type:
+                            continue
+                        vals = param_values.get(p_type.lower())
+                        if not vals:
+                            continue
+                        when_val, desc_val = vals
+                        # Second column: When to Set the Parameter
+                        for p in row.cells[1].paragraphs:
+                            p.clear()
+                        row.cells[1].paragraphs[0].add_run(when_val)
+                        # Third column: Description
+                        for p in row.cells[2].paragraphs:
+                            p.clear()
+                        row.cells[2].paragraphs[0].add_run(desc_val)
         output = io.BytesIO()
         doc.save(output)
         output.seek(0)
@@ -509,6 +589,7 @@ Please synthesize them exactly according to the provided system instructions and
         if response:
             st.session_state.generated_sd = response
             st.session_state.awaiting_missing_info = False
+            st.session_state.active_view = "output"
             st.rerun()
 
 # --- Constants & System Prompt ---
@@ -537,314 +618,503 @@ YOUR MANDATE AND STRICT RULES:
     | GBSS | N | NBC | N | APY | N |
     | KIOSK | N | Micro service | N | NPS | N |
     | Notification Engine | Y | Finance 1 | N | CBS | Y |
+11. **Parameter Table for ED1P / ED2P / ED3P / Error Message / OfficeDB (CRITICAL):**
+    - When documenting these parameters, you must output **only a single Markdown table** in the following format, with **no additional bullet points, markdown tables or descriptive text before or after the table**:
+      
+      | Type | When to Set the Parameter | Description |
+      |------|---------------------------|-------------|
+      | ED1P | Required / Not Required | Required / Not Required |
+      | ED2P | Required / Not Required | Required / Not Required |
+      | ED3P | Required / Not Required | Required / Not Required |
+      | Error Message | Required / Not Required | Required / Not Required |
+      | OfficeDB | Required / Not Required | Required / Not Required |
+
+    - For each row, set the `When to Set the Parameter` and `Description` cell values to **either "Required" or "Not Required"** (no other wording) based solely on the current CR’s requirements derived from the input documents.
+    - You may internally use any detailed descriptions found in the BRD/SD (such as “At deployment / Branch can override…”) **only for reasoning**, but you must **never copy or paraphrase that descriptive text into the output**. All visible information about these five items must live only inside this normalized table.
+    - If any existing SD/BRD already contains a markdown table or bullet list with ED1P / ED2P / ED3P / Error Message / OfficeDB and detailed text, you must **ignore it and instead replace it with this normalized table** with just Required / Not Required values.
 """
 
 # --- Sidebar: Configuration ---
 with st.sidebar:
-    st.header("⚙️ Configuration")
+    st.markdown("### Workspace")
     api_key = os.getenv("GROQ_API_KEY")
-    
+
     if api_key:
-        st.success("API Key loaded", icon="✅")
+        st.success("API key detected", icon="✅")
     else:
-        st.error("No API Key found. Please set GROQ_API_KEY in your .env file.")
-    
+        st.error("Configure `GROQ_API_KEY` in your `.env` file.")
+
     st.markdown("---")
-    st.markdown("### 📝 Instructions")
-    st.markdown("1. Ensure `template.xml` is present in the app directory.")
-    st.markdown("2. Upload all mandatory input documents below.")
-    st.markdown("3. Click 'Analyze Documents'.")
-    st.markdown("4. Supply missing info (if prompted) and Generate.")
-    
-    if st.button("Clear Inputs & Reset", key="clear_all_btn"):
+    st.markdown("### Quick steps")
+    st.markdown("- Upload BRD / URF\n- (Optional) Add Regulatory & supporting docs\n- Click **Analyze & Generate**")
+
+    if st.button("Reset session", key="clear_all_btn", use_container_width=True):
+        st.session_state.active_view = "input"
         clear_inputs()
         st.rerun()
 
     st.markdown("---")
-    st.markdown("### 🗄️ Legacy Import")
-    with st.container(border=True):
-        st.caption("Insert Old SD into Knowledge base")
-        st.file_uploader("Upload existing SD files (TBD Later)", disabled=True)
+    st.caption("Legacy SD import (coming soon)")
 
-# --- Main Interface Design ---
-st.title("📄 Solution Document Synthesizer")
-st.subheader("Architecture-Driven Document Pipeline")
-st.divider()
+# --- Global layout & theming ---
+st.markdown(
+    """
+    <style>
+        .stApp {
+            background: radial-gradient(circle at top left, #020617 0, #020617 45%, #020617 100%);
+            color: #e5e7eb;
+        }
+        .main .block-container {
+            padding-top: 0.75rem;
+        }
+        [data-testid="stSidebar"] {
+            background: #020617;
+            color: #e5e7eb;
+        }
+        [data-testid="stSidebar"] .stMarkdown, 
+        [data-testid="stSidebar"] .stMarkdown p,
+        [data-testid="stSidebar"] .stButton>button {
+            color: #e5e7eb;
+        }
+        [data-testid="stSidebar"] .stButton>button {
+            background-color: #111827;
+            border: 1px solid #1f2937;
+        }
+        .sd-root {
+            padding-top: 0.5rem;
+        }
+        .sd-hero {
+            padding: 1.25rem 1.5rem;
+            border-radius: 0.75rem;
+            background: linear-gradient(120deg, #0b1120, #111827);
+            color: #f9fafb;
+            margin-bottom: 1rem;
+        }
+        .sd-hero h1 {
+            font-size: 1.6rem;
+            margin-bottom: 0.25rem;
+        }
+        .sd-hero p {
+            font-size: 0.95rem;
+            opacity: 0.9;
+        }
+        .sd-card {
+            padding: 1.25rem 1.5rem;
+            border-radius: 0.75rem;
+            background-color: #020617;
+            border: 1px solid #1f2937;
+            box-shadow: 0 18px 45px rgba(15,23,42,0.45);
+            margin-top: 0.75rem;
+        }
+        .sd-card .stTextInput input,
+        .sd-card .stTextArea textarea {
+            background-color: #020617;
+            color: #e5e7eb;
+            border: 1px solid #374151;
+        }
+        .sd-card .stTextInput label,
+        .sd-card .stTextArea label {
+            color: #e5e7eb;
+        }
+        .sd-section-label {
+            font-size: 0.78rem;
+            letter-spacing: 0.08em;
+            text-transform: uppercase;
+            color: #9ca3af;
+            margin-bottom: 0.35rem;
+        }
+        [data-testid="stRadio"] label {
+            color: #e5e7eb;
+        }
+    </style>
+    """,
+    unsafe_allow_html=True,
+)
 
-# --- 1. Input Section (Always Visible) ---
-st.header("Input Section") 
-st.info("ℹ️ SD Template structure is automatically loaded from `template.xml`.")
+st.markdown(
+    """
+    <div class="sd-root">
+      <div class="sd-hero">
+        <h1>Solution Document Studio</h1>
+        <p>Create CBS‑only solution documents from BRD / URF inputs with a guided, auditable pipeline.</p>
+      </div>
+    </div>
+    """,
+    unsafe_allow_html=True,
+)
 
-col_cr1, col_cr2 = st.columns(2)
-with col_cr1:
-    # Auto-calculate the next CR number
-    auto_cr = get_next_cr_number(st.session_state.knowledge_base)
-    # Set it as the default value
-    current_cr = st.text_input("Current CR No. (Auto-generated)", value=auto_cr, key="current_cr")
-with col_cr2:
-    parent_cr = st.text_input("Parent CR No. (Optional)", key="parent_cr")
+nav_choice = st.radio(
+    "Navigation",
+    options=["input", "output", "kb"],
+    format_func=lambda v: {"input": "1 · Prepare inputs", "output": "2 · Generated SD", "kb": "3 · Knowledge base"}[v],
+    horizontal=True,
+    index=["input", "output", "kb"].index(st.session_state.active_view),
+)
+st.session_state.active_view = nav_choice
 
-parent_sd_content = ""
-if parent_cr and parent_cr in st.session_state.knowledge_base:
-    st.success(f"✅ Parent CR '{parent_cr}' found! Details will be pre-filled as a reference.")
-    parent_sd_content = st.session_state.knowledge_base[parent_cr]
-elif parent_cr:
-    st.warning(f"⚠️ Parent CR '{parent_cr}' not found in Knowledge Base.")
+# --- 1. Input view ---
+if st.session_state.active_view == "input":
+    st.markdown('<div class="sd-card">', unsafe_allow_html=True)
+    st.markdown('<div class="sd-section-label">Current change request</div>', unsafe_allow_html=True)
 
+    col_cr1, col_cr2 = st.columns(2)
+    with col_cr1:
+        auto_cr = get_next_cr_number(st.session_state.knowledge_base)
+        current_cr = st.text_input(
+            "Current CR number",
+            value=auto_cr,
+            key="current_cr",
+            help="Used as the identifier when saving to the knowledge base.",
+        )
+    with col_cr2:
+        parent_cr = st.text_input(
+            "Parent / reference CR (optional)",
+            key="parent_cr",
+            help="If provided and found in the knowledge base, its SD will be used as architectural reference.",
+        )
 
-colA, colB = st.columns(2)
-with colA:
-    reg_files = st.file_uploader("Upload Regulatory Document(s) (Optional)", type=['txt', 'pdf', 'docx'], key="reg_file", accept_multiple_files=True)
-with colB:
-    brd_files = st.file_uploader("Upload BRD / URF Document(s)", type=['txt', 'pdf', 'docx'], key="brd_file", accept_multiple_files=True)
+    parent_sd_content = ""
+    if parent_cr and parent_cr in st.session_state.knowledge_base:
+        st.success(
+            f"Parent CR `{parent_cr}` found. Common patterns will be reused where applicable."
+        )
+        parent_sd_content = st.session_state.knowledge_base[parent_cr]
+    elif parent_cr:
+        st.warning(f"Parent CR `{parent_cr}` not found in the knowledge base.")
 
-st.markdown("---")
-add_files = st.file_uploader("Upload Additional Document(s) (Supporting - Optional)", type=['txt', 'pdf', 'docx'], key="add_file", accept_multiple_files=True)
-st.markdown("<br>", unsafe_allow_html=True)
+    st.markdown('<div class="sd-section-label">Source documents</div>', unsafe_allow_html=True)
+    colA, colB = st.columns(2)
+    with colA:
+        reg_files = st.file_uploader(
+            "Regulatory / compliance document (optional)",
+            type=["txt", "pdf", "docx"],
+            key="reg_file",
+            accept_multiple_files=True,
+        )
+    with colB:
+        brd_files = st.file_uploader(
+            "BRD / URF document (required)",
+            type=["txt", "pdf", "docx"],
+            key="brd_file",
+            accept_multiple_files=True,
+        )
 
-# Logic Switch: Are we generating initially, or finalizing after gathering missing info?
-if not st.session_state.awaiting_missing_info:
-    generate_btn = st.button("🚀 Analyze Documents & Generate SD", type="primary", use_container_width=True)
-
-    if generate_btn:
-        reg_content = extract_text_from_files(reg_files)
-        brd_content = extract_text_from_files(brd_files)
-        additional_final_content = extract_text_from_files(add_files)
-        template_content = load_template_xml()
-
-        if not template_content:
-            st.warning("Cannot proceed without `template.xml`.")
-        elif not brd_content.strip():
-            st.warning("Please upload BRD/URF input documents.")
-        elif not api_key:
-            st.warning("GROQ_API_KEY is not configured in your .env file.")
-        else:
-            # 1. Validation Step
-            with st.status("🔍 Analyzing input documents...", expanded=True) as val_status:
-                if reg_content.strip():
-                    st.write("Validating Regulatory Document relevance...")
-                    reg_validation = check_document_relevance(reg_content, "Regulatory or Compliance", api_key)
-                    if reg_validation.startswith("INVALID"):
-                        val_status.update(label="Validation Failed", state="error", expanded=True)
-                        st.error(f"**Regulatory Document Error:** {reg_validation.replace('INVALID:', '').strip()}")
-                        st.stop()
-                else:
-                    st.write("No Regulatory Document provided. Skipping regulatory validation...")
-                
-                st.write("Validating BRD / URF Document relevance...")
-                brd_validation = check_document_relevance(brd_content, "Business Requirement or Use Case", api_key)
-                if brd_validation.startswith("INVALID"):
-                    val_status.update(label="Validation Failed", state="error", expanded=True)
-                    st.error(f"**BRD/URF Document Error:** {brd_validation.replace('INVALID:', '').strip()}")
-                    st.stop()
-                    
-                # 2. Check for Missing Info
-                st.write("Cross-referencing inputs with XML template requirements...")
-                missing_report = check_missing_information(template_content, reg_content, brd_content, api_key)
-                val_status.update(label="Analysis Complete!", state="complete", expanded=False)
-
-            # 3. Decision Fork
-            if missing_report != "NONE":
-                # Pause and ask user for missing info
-                st.session_state.awaiting_missing_info = True
-                st.session_state.missing_info_report = missing_report
-                st.session_state.cached_docs = {
-                    "reg": reg_content,
-                    "brd": brd_content,
-                    "add": additional_final_content,
-                    "tpl": template_content
-                }
-                st.rerun()
-            else:
-                # Everything looks good, proceed directly to generation
-                execute_synthesis_pipeline(reg_content, brd_content, additional_final_content, template_content, api_key)
-
-# --- 1.5 Missing Information Prompt ---
-if st.session_state.awaiting_missing_info and not st.session_state.generated_sd:
-    st.divider()
-    st.warning("⚠️ Missing Information Detected in Source Documents")
-    st.markdown("We found that the following details required by your template are missing from the uploads:")
-    st.info(st.session_state.missing_info_report)
-    
-    user_supplemental = st.text_area(
-        "📝 Provide the missing information here (or leave blank to proceed without it):", 
-        height=150
+    add_files = st.file_uploader(
+        "Additional supporting documents (optional)",
+        type=["txt", "pdf", "docx"],
+        key="add_file",
+        accept_multiple_files=True,
     )
-    
-    col1, col2 = st.columns(2)
-    with col1:
-        if st.button("Proceed and Generate SD", type="primary", use_container_width=True):
-            # Combine the original additional document info with the newly typed user info
-            combined_additional = st.session_state.cached_docs['add']
-            if user_supplemental.strip():
-                combined_additional += f"\n\n[User Provided Supplemental Information]:\n{user_supplemental}"
-                
-            execute_synthesis_pipeline(
-                st.session_state.cached_docs['reg'],
-                st.session_state.cached_docs['brd'],
-                combined_additional,
-                st.session_state.cached_docs['tpl'],
-                api_key
-            )
-    with col2:
-        if st.button("Cancel Generation", use_container_width=True):
-            clear_inputs()
-            st.rerun()
 
-# --- 2. Post-Processing View (Output Section) ---
-if st.session_state.generated_sd:
-    st.divider()
-    st.header("Output Section") 
-    st.markdown("### Synthesized Solution Document (SD)") 
-    
-    with st.container(border=True):
+    st.markdown("</div>", unsafe_allow_html=True)
+
+    st.markdown('<div class="sd-card">', unsafe_allow_html=True)
+    st.markdown('<div class="sd-section-label">Analysis & generation</div>', unsafe_allow_html=True)
+
+    if not st.session_state.awaiting_missing_info:
+        generate_btn = st.button(
+            "Analyze documents & generate SD",
+            type="primary",
+            use_container_width=True,
+        )
+
+        if generate_btn:
+            reg_content = extract_text_from_files(reg_files)
+            brd_content = extract_text_from_files(brd_files)
+            additional_final_content = extract_text_from_files(add_files)
+            template_content = load_template_xml()
+
+            if not template_content:
+                st.warning("`template.xml` is required in the application directory.")
+            elif not brd_content.strip():
+                st.warning("Please upload at least one BRD / URF document.")
+            elif not api_key:
+                st.warning("`GROQ_API_KEY` is not configured in your `.env` file.")
+            else:
+                with st.status("Reviewing inputs and template alignment...", expanded=True) as val_status:
+                    if reg_content.strip():
+                        st.write("Validating regulatory content…")
+                        reg_validation = check_document_relevance(
+                            reg_content, "Regulatory or Compliance", api_key
+                        )
+                        if reg_validation.startswith("INVALID"):
+                            val_status.update(
+                                label="Validation failed", state="error", expanded=True
+                            )
+                            st.error(
+                                f"Regulatory document issue: {reg_validation.replace('INVALID:', '').strip()}"
+                            )
+                            st.stop()
+                    else:
+                        st.write("No regulatory document supplied; continuing without it.")
+
+                    st.write("Validating BRD / URF content…")
+                    brd_validation = check_document_relevance(
+                        brd_content, "Business Requirement or Use Case", api_key
+                    )
+                    if brd_validation.startswith("INVALID"):
+                        val_status.update(
+                            label="Validation failed", state="error", expanded=True
+                        )
+                        st.error(
+                            f"BRD / URF document issue: {brd_validation.replace('INVALID:', '').strip()}"
+                        )
+                        st.stop()
+
+                    st.write("Checking for gaps against the SD XML template…")
+                    missing_report = check_missing_information(
+                        template_content, reg_content, brd_content, api_key
+                    )
+                    val_status.update(
+                        label="Input analysis complete", state="complete", expanded=False
+                    )
+
+                if missing_report != "NONE":
+                    st.session_state.awaiting_missing_info = True
+                    st.session_state.missing_info_report = missing_report
+                    st.session_state.cached_docs = {
+                        "reg": reg_content,
+                        "brd": brd_content,
+                        "add": additional_final_content,
+                        "tpl": template_content,
+                    }
+                    st.rerun()
+                else:
+                    execute_synthesis_pipeline(
+                        reg_content,
+                        brd_content,
+                        additional_final_content,
+                        template_content,
+                        api_key,
+                    )
+
+    if st.session_state.awaiting_missing_info and not st.session_state.generated_sd:
+        st.warning("Some required details are missing from the uploaded documents.")
+        st.markdown(
+            "The model flagged the following gaps against the XML SD template:"
+        )
+        st.info(st.session_state.missing_info_report)
+
+        user_supplemental = st.text_area(
+            "Provide any additional information to close these gaps (optional):",
+            height=160,
+        )
+
+        col1, col2 = st.columns(2)
+        with col1:
+            if st.button("Proceed and generate SD", type="primary", use_container_width=True):
+                combined_additional = st.session_state.cached_docs["add"]
+                if user_supplemental.strip():
+                    combined_additional += (
+                        f"\n\n[User Provided Supplemental Information]:\n{user_supplemental}"
+                    )
+
+                execute_synthesis_pipeline(
+                    st.session_state.cached_docs["reg"],
+                    st.session_state.cached_docs["brd"],
+                    combined_additional,
+                    st.session_state.cached_docs["tpl"],
+                    api_key,
+                )
+        with col2:
+            if st.button("Cancel generation", use_container_width=True):
+                clear_inputs()
+                st.rerun()
+
+    st.markdown("</div>", unsafe_allow_html=True)
+
+# --- 2. Output view ---
+if st.session_state.active_view == "output":
+    if not st.session_state.generated_sd:
+        st.info("No solution document has been generated yet. Use the **Prepare inputs** tab to start.")
+    else:
+        st.markdown('<div class="sd-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sd-section-label">Generated document</div>', unsafe_allow_html=True)
         st.markdown(st.session_state.generated_sd)
-        
-    st.markdown("### ✍️ Refine Generated Document")
-    with st.form("edit_sd_form"):
-        col_edit1, col_edit2 = st.columns([4, 1])
-        with col_edit1:
-            edit_instruction = st.text_input(
-                "Ask the AI to change something", 
-                placeholder="e.g., 'Expand the Assumptions section', 'Make the tone more formal'",
-                label_visibility="collapsed"
-            )
-        with col_edit2:
-            submit_edit = st.form_submit_button("✨ Apply Revision", use_container_width=True)
-            
-        if submit_edit and edit_instruction.strip():
-            with st.status("🔄 Refining document...", expanded=True) as edit_status:
-                st.write(f"Applying instruction: '{edit_instruction}'...")
-                revised_sd = refine_solution_document(st.session_state.generated_sd, edit_instruction, api_key)
-                edit_status.update(label="Revision Complete!", state="complete", expanded=False)
-                
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        st.markdown('<div class="sd-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sd-section-label">Refine content</div>', unsafe_allow_html=True)
+        with st.form("edit_sd_form"):
+            col_edit1, col_edit2 = st.columns([4, 1])
+            with col_edit1:
+                edit_instruction = st.text_input(
+                    "Describe the refinement you want to apply",
+                    placeholder="e.g., “Tighten the Executive Summary tone”",
+                )
+            with col_edit2:
+                submit_edit = st.form_submit_button(
+                    "Apply refinement", use_container_width=True
+                )
+
+            if submit_edit and edit_instruction.strip():
+                with st.status("Refining document with your instructions…", expanded=True) as edit_status:
+                    st.write(f"Instruction: `{edit_instruction}`")
+                    revised_sd = refine_solution_document(
+                        st.session_state.generated_sd, edit_instruction, api_key
+                    )
+                    edit_status.update(
+                        label="Revision complete", state="complete", expanded=False
+                    )
+
                 if revised_sd:
-                    # Update the state with the newly edited document
                     st.session_state.generated_sd = revised_sd
                     st.rerun()
-        
-    st.markdown("### Post-Synthesis Pipeline")
-    
-    col1, col2, col3 = st.columns(3)
-    with col1:
-        # Standard Save Attempt
-        if st.button("✅ Insert into Knowledge Base", key="save_kb_btn", type="primary", use_container_width=True):
-            cr_key = st.session_state.current_cr.strip() if st.session_state.current_cr.strip() else get_next_cr_number(st.session_state.knowledge_base)
-            
-            # Uniqueness Check
-            if cr_key in st.session_state.knowledge_base:
-                st.session_state.cr_conflict = cr_key
-            else:
-                # Save normally if unique
-                st.session_state.knowledge_base[cr_key] = st.session_state.generated_sd
-                with open("knowledge_base.json", "w", encoding="utf-8") as f:
-                    json.dump(st.session_state.knowledge_base, f, indent=4)
-                    
-                st.success(f"Document added to KB under '{cr_key}'!")
-                clear_inputs() # Resets all file inputs and allows auto-increment on rerun
-                st.rerun()
-                
-        # Conflict Resolution UI (Appears only if a duplicate is detected)
-        if st.session_state.cr_conflict:
-            st.warning(f"⚠️ The CR No. '{st.session_state.cr_conflict}' already exists!")
-            st.markdown("Would you like to auto-generate a new one or type a different one above?")
-            
-            res_col1, res_col2 = st.columns(2)
-            with res_col1:
-                if st.button("Auto-Assign & Save", use_container_width=True):
-                    new_cr = get_next_cr_number(st.session_state.knowledge_base)
-                    st.session_state.knowledge_base[new_cr] = st.session_state.generated_sd
+
+        st.markdown("</div>", unsafe_allow_html=True)
+
+        st.markdown('<div class="sd-card">', unsafe_allow_html=True)
+        st.markdown('<div class="sd-section-label">Post‑processing</div>', unsafe_allow_html=True)
+
+        col1, col2, col3 = st.columns(3)
+        with col1:
+            if st.button(
+                "Save to knowledge base",
+                key="save_kb_btn",
+                type="primary",
+                use_container_width=True,
+            ):
+                current_cr_value = st.session_state.get("current_cr", "").strip()
+                cr_key = (
+                    current_cr_value
+                    if current_cr_value
+                    else get_next_cr_number(st.session_state.knowledge_base)
+                )
+
+                if cr_key in st.session_state.knowledge_base:
+                    st.session_state.cr_conflict = cr_key
+                else:
+                    st.session_state.knowledge_base[cr_key] = st.session_state.generated_sd
                     with open("knowledge_base.json", "w", encoding="utf-8") as f:
                         json.dump(st.session_state.knowledge_base, f, indent=4)
-                    
-                    st.success(f"Saved successfully as '{new_cr}'!")
+
+                    st.success(f"Document stored under `{cr_key}`.")
+                    st.session_state.active_view = "kb"
                     clear_inputs()
                     st.rerun()
-            with res_col2:
-                if st.button("I'll type a new one", use_container_width=True):
-                    st.session_state.cr_conflict = None
-                    st.rerun()
-            
-    with col2:
-        filled_docx = create_filled_sd_docx(st.session_state.generated_sd)
-        if filled_docx:
-            cr_label = st.session_state.get("current_cr", "SD").strip() or "SD"
-            st.download_button(
-                label="📥 Download SD (DOCX)",
-                data=filled_docx,
-                file_name=f"{cr_label}_Solution_Document.docx",
-                mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
-                use_container_width=True,
-                help="Filled SD Raw Format with logos and layout. Open in Word to print or save as PDF."
-            )
-        else:
-            st.warning("Could not create filled DOCX. Ensure SD Raw Format.docx exists in the project folder.")
-        
-    with col3:
-        if st.button("❌ Discard Output & Start Over", key="discard_btn", use_container_width=True):
-            clear_inputs()
-            st.rerun()
 
-# --- 3. Knowledge Base Section ---
-st.divider()
-st.header("Knowledge Base")
-if not st.session_state.knowledge_base:
-    st.info("The knowledge base is currently empty. Generated documents can be stored here for future reference.")
-else:
-    # Convert to list to avoid runtime errors if dictionary changes size during iteration
-    for cr_key, sd_item in reversed(list(st.session_state.knowledge_base.items())):
-        with st.expander(f"🗃️ CR No: {cr_key}"):
-            
-            # Action Buttons Row
-            col1, col2, col3, col4 = st.columns([2, 2, 2, 4])
-            
-            with col1:
-                # PDF Export
-                pdf_bytes = generate_pdf(sd_item)
-                st.download_button(
-                    label="📥 PDF",
-                    data=pdf_bytes,
-                    file_name=f"{cr_key}_Solution_Document.pdf",
-                    mime="application/pdf",
-                    key=f"dl_kb_{cr_key}",
-                    use_container_width=True
+            if st.session_state.cr_conflict:
+                st.warning(
+                    f"The CR number `{st.session_state.cr_conflict}` already exists in the knowledge base."
                 )
-            
-            with col2:
-                # Toggle Edit Mode
-                is_editing = st.session_state.kb_edit_mode.get(cr_key, False)
-                if st.button("✏️ Edit" if not is_editing else "❌ Cancel", key=f"edit_toggle_{cr_key}", use_container_width=True):
-                    st.session_state.kb_edit_mode[cr_key] = not is_editing
-                    st.rerun()
-            
-            with col3:
-                # Delete Document
-                if st.button("🗑️ Delete", key=f"del_{cr_key}", type="primary", use_container_width=True):
-                    # Remove from session state and save to JSON
-                    del st.session_state.knowledge_base[cr_key]
-                    with open("knowledge_base.json", "w", encoding="utf-8") as f:
-                        json.dump(st.session_state.knowledge_base, f, indent=4)
-                    
-                    # Clean up edit mode state if it exists
-                    if cr_key in st.session_state.kb_edit_mode:
-                        del st.session_state.kb_edit_mode[cr_key]
-                        
-                    st.rerun()
+                st.markdown(
+                    "Choose whether to auto‑assign the next CR number or provide a new one."
+                )
+                res_col1, res_col2 = st.columns(2)
+                with res_col1:
+                    if st.button("Auto‑assign and save", use_container_width=True):
+                        new_cr = get_next_cr_number(st.session_state.knowledge_base)
+                        st.session_state.knowledge_base[new_cr] = st.session_state.generated_sd
+                        with open("knowledge_base.json", "w", encoding="utf-8") as f:
+                            json.dump(st.session_state.knowledge_base, f, indent=4)
 
-            st.markdown("---")
-            
-            # Display or Edit View
-            if st.session_state.kb_edit_mode.get(cr_key, False):
-                # Edit Mode View
-                new_sd_content = st.text_area("Edit Document Markdown:", value=sd_item, height=400, key=f"text_area_{cr_key}")
-                
-                if st.button("💾 Save Changes", key=f"save_edit_{cr_key}", type="primary"):
-                    st.session_state.knowledge_base[cr_key] = new_sd_content
-                    with open("knowledge_base.json", "w", encoding="utf-8") as f:
-                        json.dump(st.session_state.knowledge_base, f, indent=4)
-                    st.session_state.kb_edit_mode[cr_key] = False
-                    st.success("Changes saved!")
-                    st.rerun()
+                        st.success(f"Saved as `{new_cr}`.")
+                        st.session_state.active_view = "kb"
+                        clear_inputs()
+                        st.rerun()
+                with res_col2:
+                    if st.button("I'll type a new one", use_container_width=True):
+                        st.session_state.cr_conflict = None
+                        st.rerun()
+
+        with col2:
+            filled_docx = create_filled_sd_docx(st.session_state.generated_sd)
+            if filled_docx:
+                cr_label = st.session_state.get("current_cr", "SD").strip() or "SD"
+                st.download_button(
+                    label="Download SD as DOCX",
+                    data=filled_docx,
+                    file_name=f"{cr_label}_Solution_Document.docx",
+                    mime="application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    use_container_width=True,
+                    help="Exports the SD into the RAW SD template for Word.",
+                )
             else:
-                # Standard Markdown View
-                st.markdown(sd_item)
+                st.warning(
+                    "The RAW SD Word template is missing. Place `SD Raw Format.docx` in the app folder."
+                )
+
+        with col3:
+            if st.button(
+                "Discard current SD and start over",
+                key="discard_btn",
+                use_container_width=True,
+            ):
+                st.session_state.active_view = "input"
+                clear_inputs()
+                st.rerun()
+
+        st.markdown("</div>", unsafe_allow_html=True)
+
+# --- 3. Knowledge base view ---
+if st.session_state.active_view == "kb":
+    if not st.session_state.knowledge_base:
+        st.info(
+            "The knowledge base is empty. Once you save generated SDs, they will appear here for reuse and editing."
+        )
+    else:
+        for cr_key, sd_item in reversed(list(st.session_state.knowledge_base.items())):
+            with st.expander(f"CR {cr_key}"):
+                col1, col2, col3, _ = st.columns([2, 2, 2, 4])
+
+                with col1:
+                    pdf_bytes = generate_pdf(sd_item)
+                    st.download_button(
+                        label="Export as PDF",
+                        data=pdf_bytes,
+                        file_name=f"{cr_key}_Solution_Document.pdf",
+                        mime="application/pdf",
+                        key=f"dl_kb_{cr_key}",
+                        use_container_width=True,
+                    )
+
+                with col2:
+                    is_editing = st.session_state.kb_edit_mode.get(cr_key, False)
+                    if st.button(
+                        "Edit markdown" if not is_editing else "Cancel editing",
+                        key=f"edit_toggle_{cr_key}",
+                        use_container_width=True,
+                    ):
+                        st.session_state.kb_edit_mode[cr_key] = not is_editing
+                        st.rerun()
+
+                with col3:
+                    if st.button(
+                        "Delete from knowledge base",
+                        key=f"del_{cr_key}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        del st.session_state.knowledge_base[cr_key]
+                        with open("knowledge_base.json", "w", encoding="utf-8") as f:
+                            json.dump(st.session_state.knowledge_base, f, indent=4)
+
+                        if cr_key in st.session_state.kb_edit_mode:
+                            del st.session_state.kb_edit_mode[cr_key]
+
+                        st.rerun()
+
+                st.markdown("---")
+
+                if st.session_state.kb_edit_mode.get(cr_key, False):
+                    new_sd_content = st.text_area(
+                        "Edit SD markdown",
+                        value=sd_item,
+                        height=400,
+                        key=f"text_area_{cr_key}",
+                    )
+
+                    if st.button(
+                        "Save changes",
+                        key=f"save_edit_{cr_key}",
+                        type="primary",
+                        use_container_width=True,
+                    ):
+                        st.session_state.knowledge_base[cr_key] = new_sd_content
+                        with open("knowledge_base.json", "w", encoding="utf-8") as f:
+                            json.dump(st.session_state.knowledge_base, f, indent=4)
+                        st.session_state.kb_edit_mode[cr_key] = False
+                        st.success("Updated document saved.")
+                        st.rerun()
+                else:
+                    st.markdown(sd_item)
